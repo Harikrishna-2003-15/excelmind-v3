@@ -1,0 +1,400 @@
+// Prisma schema for ExcelMind AI
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ──────────────── USERS ────────────────
+
+model User {
+  id             String   @id @default(cuid())
+  clerkId        String   @unique
+  email          String   @unique
+  name           String?
+  imageUrl       String?
+  plan           Plan     @default(FREE)
+  stripeCustomerId  String?  @unique
+  stripeSubscriptionId String? @unique
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  files          File[]
+  filterViews    FilterView[]
+  dashboards     Dashboard[]
+  templates      Template[]
+  usageLogs      UsageLog[]
+  workspaceMemberships WorkspaceMember[]
+  ownedWorkspaces Workspace[] @relation("WorkspaceOwner")
+  comments       Comment[]
+  sheetVersions  SheetVersion[]
+  notifications  Notification[]
+  sentInvitations Invitation[] @relation("InvitationInviter")
+  apiKeys        ApiKey[]
+  webhooks       Webhook[]
+  publicForms    PublicForm[]
+  activityLogs   ActivityLog[]
+  onboarding     OnboardingState?
+}
+
+enum Plan {
+  FREE
+  PRO
+  TEAM
+}
+
+// ──────────────── WORKSPACES (chunk 4) ────────────────
+
+model Workspace {
+  id        String   @id @default(cuid())
+  name      String
+  ownerId   String
+  owner     User     @relation("WorkspaceOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  members   WorkspaceMember[]
+  files     File[]
+  invitations Invitation[]
+}
+
+model WorkspaceMember {
+  id          String   @id @default(cuid())
+  workspaceId String
+  userId      String
+  role        WorkspaceRole @default(MEMBER)
+  createdAt   DateTime @default(now())
+
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+}
+
+enum WorkspaceRole {
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+// ──────────────── FILES & SHEETS ────────────────
+
+// A File can either be uploaded (has blobUrl) or template-created (no blobUrl, has sheets).
+// This unified model means filter views, dashboards, and AI insights work the same way for both.
+model File {
+  id           String   @id @default(cuid())
+  userId       String
+  workspaceId  String?
+
+  filename     String
+  source       FileSource @default(UPLOAD)  // UPLOAD or TEMPLATE
+  blobUrl      String?    // null for template-created files
+  sizeBytes    Int        @default(0)
+
+  // Used for single-sheet uploaded files (legacy chunk 2 fields, kept for compatibility)
+  rowCount     Int?
+  columnCount  Int?
+  detectedDomain String?
+  schema       Json?
+  profile      Json?
+
+  isShared     Boolean  @default(false)
+  shareToken   String?  @unique
+
+  deletedAt    DateTime? // soft-delete (null = active, set = in trash)
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user         User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  workspace    Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
+  sheets       Sheet[]
+  filterViews  FilterView[]
+  dashboards   Dashboard[]
+  webhooks     Webhook[]
+
+  @@index([userId])
+  @@index([workspaceId])
+}
+
+enum FileSource {
+  UPLOAD     // user uploaded an existing .xlsx/.csv
+  TEMPLATE   // user created from a template (multi-sheet support)
+}
+
+// One Sheet per tab in a multi-sheet file.
+// For UPLOAD-source files, we still create one Sheet so the UI is uniform.
+model Sheet {
+  id           String   @id @default(cuid())
+  fileId       String
+  name         String
+  position     Int      @default(0)        // display order
+  templateKey  String?                     // e.g. "hr.employee_master" for built-in templates
+  templateName String?                     // human label
+  fields       Json     @default("[]")     // [{ id, name, type, required, defaultValue, options, ... }]
+  rows         Json     @default("[]")     // [{ ...fieldValues }]
+  formatRules  Json     @default("[]")     // conditional formatting rules
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  file         File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  comments     Comment[]
+  versions     SheetVersion[]
+  publicForms  PublicForm[]
+
+  @@index([fileId])
+  @@unique([fileId, position])
+}
+
+// ──────────────── USER TEMPLATES ────────────────
+
+model Template {
+  id          String   @id @default(cuid())
+  userId      String
+  name        String
+  sector      String   // free-form: "HR", "Sales", "Custom", etc.
+  description String?
+  fields      Json     // same shape as Sheet.fields
+  isPublic    Boolean  @default(false)  // for chunk 4 — share templates
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user        User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ──────────────── SAVED VIEWS ────────────────
+
+model FilterView {
+  id          String   @id @default(cuid())
+  fileId      String
+  sheetId     String?  // optional — filter views can target a specific sheet
+  userId      String
+  name        String
+  filters     Json
+  globalLogic String   @default("AND")
+  createdAt   DateTime @default(now())
+
+  file        File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  user        User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([fileId])
+  @@index([userId])
+}
+
+model Dashboard {
+  id           String   @id @default(cuid())
+  fileId       String
+  sheetId      String?
+  userId       String
+  name         String
+  config       Json
+  isShared     Boolean  @default(false)
+  shareToken   String?  @unique
+  createdAt    DateTime @default(now())
+
+  file         File @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  user         User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([fileId])
+  @@index([userId])
+}
+
+// ──────────────── USAGE TRACKING ────────────────
+
+model UsageLog {
+  id        String   @id @default(cuid())
+  userId    String
+  event     String
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, event, createdAt])
+}
+
+// ──────────────── COMMENTS ────────────────
+// Row-level comments on template-based sheets
+model Comment {
+  id        String   @id @default(cuid())
+  sheetId   String
+  rowIndex  Int      // 0-based row index in sheet.rows[]
+  fieldName String?  // null = comment on the whole row
+  userId    String
+  text      String
+  resolved  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sheet     Sheet @relation(fields: [sheetId], references: [id], onDelete: Cascade)
+  user      User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([sheetId, rowIndex])
+}
+
+// ──────────────── VERSION HISTORY ────────────────
+// Snapshot of a sheet's fields+rows taken on each explicit save
+model SheetVersion {
+  id        String   @id @default(cuid())
+  sheetId   String
+  userId    String
+  label     String?   // optional user label
+  fields    Json
+  rows      Json
+  rowCount  Int       @default(0)
+  createdAt DateTime  @default(now())
+
+  sheet     Sheet @relation(fields: [sheetId], references: [id], onDelete: Cascade)
+  user      User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([sheetId, createdAt])
+}
+
+// ──────────────── INVITATIONS ────────────────
+// Pending workspace invites — recipient may not have an account yet
+model Invitation {
+  id          String   @id @default(cuid())
+  workspaceId String
+  email       String
+  role        WorkspaceRole @default(MEMBER)
+  invitedBy   String   // userId of inviter
+  token       String   @unique
+  status      InviteStatus @default(PENDING)
+  createdAt   DateTime @default(now())
+  expiresAt   DateTime
+
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  inviter     User      @relation("InvitationInviter", fields: [invitedBy], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, email])
+  @@index([email])
+  @@index([token])
+}
+
+enum InviteStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+// ──────────────── NOTIFICATIONS ────────────────
+// In-app notification feed (comments, mentions, plan warnings, invite accepted)
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String   // recipient
+  type      String   // "comment", "mention", "invite_accepted", "plan_limit", "workspace_invite"
+  title     String
+  body      String?
+  link      String?  // relative URL the user can navigate to
+  meta      Json?
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, read, createdAt])
+}
+
+// ──────────────── API ACCESS ────────────────
+// Developer API keys for programmatic access to the user's data
+model ApiKey {
+  id          String   @id @default(cuid())
+  userId      String
+  name        String   // user-facing label (e.g. "Production server")
+  keyHash     String   @unique  // sha256 of the key — we only show the full key once on creation
+  prefix      String   // first 8 chars displayed in UI (e.g. "exm_abc1...")
+  scopes      String[] // ["read", "write", "admin"]
+  lastUsedAt  DateTime?
+  expiresAt   DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime @default(now())
+
+  user        User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// ──────────────── WEBHOOKS ────────────────
+model Webhook {
+  id          String   @id @default(cuid())
+  userId      String
+  fileId      String?  // null = fires for all files; otherwise scoped to one
+  url         String
+  events      String[] // ["sheet.row.created", "sheet.row.updated", "sheet.row.deleted", "comment.created"]
+  secret      String   // for signature verification
+  active      Boolean  @default(true)
+  failureCount Int     @default(0)
+  lastFiredAt DateTime?
+  lastStatus  Int?
+  createdAt   DateTime @default(now())
+
+  user        User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  file        File? @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([fileId])
+}
+
+// ──────────────── PUBLIC FORMS ────────────────
+// Public form that writes into a sheet — huge use case (signup, surveys, lead capture)
+model PublicForm {
+  id            String   @id @default(cuid())
+  sheetId       String
+  userId        String   // form owner
+  title         String
+  description   String?
+  successMessage String? @default("Thanks! Your submission has been recorded.")
+  fields        Json     // which fields to expose, with optional overrides (label, placeholder, required)
+  shareToken    String   @unique
+  active        Boolean  @default(true)
+  submissionCount Int    @default(0)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  sheet         Sheet @relation(fields: [sheetId], references: [id], onDelete: Cascade)
+  user          User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([sheetId])
+  @@index([userId])
+}
+
+// ──────────────── ACTIVITY LOG ────────────────
+// "Who changed what when" audit trail — Enterprise must-have
+model ActivityLog {
+  id        String   @id @default(cuid())
+  userId    String
+  fileId    String?
+  sheetId   String?
+  action    String   // "file.created", "file.deleted", "sheet.row.added", etc.
+  details   Json?    // payload-specific details
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user      User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([fileId, createdAt])
+}
+
+// ──────────────── ONBOARDING ────────────────
+// Per-user onboarding state — track which steps have been completed
+model OnboardingState {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  tourCompleted   Boolean  @default(false)
+  firstFileCreated Boolean @default(false)
+  firstAIUse      Boolean  @default(false)
+  firstShare      Boolean  @default(false)
+  dismissedTips   String[] // tip IDs the user has explicitly dismissed
+  updatedAt       DateTime @updatedAt
+  createdAt       DateTime @default(now())
+
+  user            User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
